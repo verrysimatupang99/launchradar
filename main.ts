@@ -107,8 +107,9 @@ if (issue) {
   process.exit(1);
 }
 
-rmSync(output, { recursive: true, force: true });
 mkdirSync(output, { recursive: true });
+for (const sub of ['dashboard', 'screenshots']) rmSync(join(output, sub), { recursive: true, force: true });
+for (const stale of ['board.json', 'data.js', 'dossier.json']) rmSync(join(output, stale), { force: true });
 writeFileSync(join(output, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(output, 'data.js'), pageData(radar, board));
 const dashboardFiles = copyTree(join(here, 'dashboard'), join(output, 'dashboard'));
