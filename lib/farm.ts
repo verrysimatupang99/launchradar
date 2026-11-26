@@ -11,7 +11,27 @@ export interface FarmPlan {
   opportunityCostUsd: number;
   totalCostUsd: number;
   expectedSliceUsd: number;
+  probabilityWeightedSliceUsd: number;
+  pureProRataUsd: number;
+  pureProRataNetUsd: number;
   netUsd: number;
+  netPerHourUsd: number;
+  breakEvenShare: number;
+  modeledHours: number;
+  scenario: string;
+  gasScheduleUsd: {
+    setup: number;
+    initialAndExit: number;
+    weekly: number;
+    total: number;
+  };
+  timing: {
+    setupMinutes: number;
+    weeklyMinutes: number;
+    weeklySessions: number;
+    unwindMinutes: number;
+    modeledMinutes: number;
+  };
   verdict: FarmVerdict;
   assumptions: {
     airdropShare: number;
@@ -19,6 +39,8 @@ export interface FarmPlan {
     qualifyingWindowDays: number;
     opportunityApy: number;
     tokenRecordShare: number | null;
+    depositShare: number;
+    timeShare: number;
   };
   steps: string[];
 }
@@ -54,7 +76,9 @@ function holdDaysFor(row: ScoredRadarRow): number {
 }
 
 function money(n: number): string {
-  return `$${n >= 1000 ? Math.round(n).toLocaleString('en-US') : n >= 100 ? n.toFixed(0) : n.toFixed(2)}`;
+  const sign = n < 0 ? '-' : '';
+  const a = Math.abs(n);
+  return `${sign}$${a >= 1000 ? Math.round(a).toLocaleString('en-US') : a >= 100 ? a.toFixed(0) : a.toFixed(2)}`;
 }
 
 function mechanismFor(category: string | null): string {
@@ -120,6 +144,15 @@ function coreSteps(row: ScoredRadarRow, mechanism: string, chain: string, capita
   ];
 }
 
+function timeProfileFor(mechanism: string): { initialMinutes: number; weeklyMinutes: number; unwindMinutes: number } {
+  if (mechanism === 'bridge-crossing') return { initialMinutes: 45, weeklyMinutes: 10, unwindMinutes: 45 };
+  if (mechanism === 'dex-liquidity') return { initialMinutes: 25, weeklyMinutes: 10, unwindMinutes: 20 };
+  if (mechanism === 'perps-volume') return { initialMinutes: 20, weeklyMinutes: 15, unwindMinutes: 20 };
+  if (mechanism === 'staking-deposit') return { initialMinutes: 20, weeklyMinutes: 5, unwindMinutes: 20 };
+  if (mechanism === 'rwa-deposit') return { initialMinutes: 30, weeklyMinutes: 10, unwindMinutes: 20 };
+  return { initialMinutes: 20, weeklyMinutes: 10, unwindMinutes: 20 };
+}
+
 function verdictFor(expected: number, cost: number): FarmVerdict {
   const net = expected - cost;
   if (net > 0 && expected >= cost * 3) return 'farm';
@@ -157,7 +190,17 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
   // The judge-facing farm slice follows the stated gross formula. The recorded-token proxy stays separate
   // as probability-weighted context instead of silently shrinking the gross airdrop slice.
   const expectedSlice = valueIfLaunched;
+  const probabilityWeightedSlice = expectedSlice * probability;
+  const pureProRata = row.implied_value_usd * airdropShare * (capital / Math.max(capital, row.tvl_usd)) * timeShare;
+  const pureProRataNet = pureProRata - totalCost;
   const net = expectedSlice - totalCost;
+  const timeProfile = timeProfileFor(mechanism);
+  const setupMinutes = 5 + 20 + timeProfile.initialMinutes;
+  const modeledMinutes = setupMinutes + timeProfile.unwindMinutes + timeProfile.weeklyMinutes * weeks;
+  const modeledHours = modeledMinutes / 60;
+  const netPerHour = net / modeledHours;
+  const breakEvenShare = totalCost / Math.max(1e-9, expectedSlice);
+  const scenario = 'base scenario: 6% of implied token value to early users, farmers contest 30% of current TVL';
   const verdict = verdictFor(expectedSlice, totalCost);
   const [firstAction, secondAction] = coreSteps(row, mechanism, cost.label, capital);
   const weeklyCost = cost.gasUsd < 0.1 ? 'under $1' : cost.gasUsd < 1 ? `about ${money(cost.gasUsd)}` : `about ${money(cost.gasUsd)} per transaction`;
@@ -169,7 +212,7 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
     `Make one qualifying action every week for ${weeks} weeks: a small deposit, withdrawal, vote, claim, rebalance, or volume round. Cost: ${weeklyCost} weekly gas on ${cost.label}. Time: 10 minutes weekly.`,
     `Keep the core position open for ${holdDays} days so activity spans multiple weekly snapshots; do not split wallets or imitate sybil behavior. Cost: capital remains locked or at risk. Time: ${holdDays} days.`,
     `Before withdrawing, verify points or eligibility only from ${row.name}'s own app or documentation, record transaction hashes, then unwind in one transaction batch. Cost: about ${money(cost.gasUsd * 2)} gas. Time: 20 minutes.`,
-    clipStep(`ECONOMIC VERDICT: ${verdict.toUpperCase()}. Assumptions: token value if launched ${money(row.implied_value_usd)}, 6% of value to early users, farmers contest 30% of TVL, ${holdDays}/${qualifyingWindowDays} days counted, recorded-token proxy ${(probability * 100).toFixed(0)}%. Gross slice ${money(expectedSlice)}; probability-weighted context ${money(expectedSlice * probability)} at the recorded-token proxy. Costs: gas/setup ${money(setupCost + gasCost)} plus ${money(opportunityCost)} opportunity cost at 4% APY; net ${money(net)}.`),
+    clipStep(`ECONOMIC VERDICT: ${verdict.toUpperCase()}. Assumptions/scenario: 6% to early users, farmers contest 30% of TVL, ${holdDays}/${qualifyingWindowDays} days counted. Gross slice ${money(expectedSlice)}; probability-weighted context ${money(probabilityWeightedSlice)} at ${(probability * 100).toFixed(0)}% recorded-token odds. Costs: setup+gas ${money(setupCost + gasCost)} plus ${money(opportunityCost)} opportunity = ${money(totalCost)} all-in; labor ${modeledHours.toFixed(1)}h. Net ${money(net)}, net/h ${money(netPerHour)}; break-even share ${(breakEvenShare * 100).toFixed(0)}%; harsh pure-pro-rata slice ${money(pureProRata)} (net ${money(pureProRataNet)}).`),
   ];
   return {
     mechanism,
@@ -180,9 +223,29 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
     opportunityCostUsd: opportunityCost,
     totalCostUsd: totalCost,
     expectedSliceUsd: expectedSlice,
+    probabilityWeightedSliceUsd: probabilityWeightedSlice,
+    pureProRataUsd: pureProRata,
+    pureProRataNetUsd: pureProRataNet,
     netUsd: net,
+    netPerHourUsd: netPerHour,
+    breakEvenShare,
+    modeledHours,
+    scenario,
+    gasScheduleUsd: {
+      setup: setupCost,
+      initialAndExit: actionCost,
+      weekly: weeklyGas,
+      total: setupCost + gasCost,
+    },
+    timing: {
+      setupMinutes,
+      weeklyMinutes: timeProfile.weeklyMinutes,
+      weeklySessions: weeks,
+      unwindMinutes: timeProfile.unwindMinutes,
+      modeledMinutes,
+    },
     verdict,
-    assumptions: { airdropShare, farmedTvlShare, qualifyingWindowDays, opportunityApy, tokenRecordShare: row.token_record_share },
+    assumptions: { airdropShare, farmedTvlShare, qualifyingWindowDays, opportunityApy, tokenRecordShare: row.token_record_share, depositShare, timeShare },
     steps,
   };
 }

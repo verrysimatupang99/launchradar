@@ -20,7 +20,7 @@ export interface Snapshot {
 }
 
 export type ClassificationKind = 'priced-comparable' | 'rankable' | 'excluded';
-export type CandidateTerm = 'growth' | 'age';
+export type CandidateTerm = 'growth' | 'age' | 'chains' | 'ethereum' | 'curvature';
 export type RegressionMethod = 'ols' | 'huber';
 
 export interface ProtocolClassification {
@@ -61,6 +61,8 @@ export interface PipelineFit {
   terms: CandidateTerm[];
   method: RegressionMethod;
   medianAgeDays: number;
+  medianLogTvl: number;
+  scaleLogTvl: number;
   categoryOffsets: Map<string, CategoryOffset>;
   capUsd: number;
 }
@@ -90,9 +92,13 @@ export interface FittedCurve extends PipelineFit {
   sizeCoefficient: number;
   growthCoefficient: number;
   ageCoefficient: number;
+  chainsCoefficient: number;
+  ethereumCoefficient: number;
+  curvatureCoefficient: number;
   comparablesCount: number;
   selection: TermSelection;
   residualBand: { p25: number; p75: number; median: number };
+  outOfFoldResiduals: number[];
   categoryOffsetList: CategoryOffset[];
   comparables: ComparablePoint[];
 }
@@ -114,6 +120,8 @@ export interface ValidationMetrics {
   rmseUsd: number;
   medaeLog10: number;
   rmseLog10: number;
+  factorMiss: number;
+  spearman: number;
   within2x: number;
   within5x: number;
 }
@@ -121,12 +129,42 @@ export interface ValidationMetrics {
 export interface ValidationPair {
   actual: number;
   predicted: number;
+  slug?: string;
+  name?: string;
+  category?: string;
+  tvlUsd?: number;
+}
+
+export interface ValidationMiss {
+  slug: string;
+  name: string;
+  category: string;
+  actualUsd: number;
+  predictedUsd: number;
+  factorMiss: number;
+  direction: 'over' | 'under';
+}
+
+export interface ValidationDecile {
+  decile: number;
+  count: number;
+  minTvlUsd: number;
+  maxTvlUsd: number;
+  factorMiss: number;
+  label: string;
+}
+
+export interface ValidationLimits {
+  deciles: ValidationDecile[];
+  worstDecile: ValidationDecile;
+  worstMisses: ValidationMiss[];
 }
 
 export interface ValidationSuite {
   loo: { model: ValidationMetrics; baseline: ValidationMetrics };
   repeated5fold: { model: ValidationMetrics; baseline: ValidationMetrics; repetitions: number; folds: number; seeds: number[] };
   walkForward: { model: ValidationMetrics; baseline: ValidationMetrics; windows: number; datedCount: number; omittedNoDate: number };
+  limits: ValidationLimits;
   baseline: string;
   units: string;
 }
@@ -165,17 +203,26 @@ export interface ScoredRadarRow {
   value_p25_usd: number;
   value_p75_usd: number;
   token_record_share: number | null;
+  odds: number | null;
   probability_weighted_ev_usd: number | null;
+  rank_p05: number;
+  rank_p95: number;
   valuation: {
     intercept: number;
     sizeCoefficient: number;
     growthCoefficient: number;
     ageCoefficient: number;
+    chainsCoefficient: number;
+    ethereumCoefficient: number;
+    curvatureCoefficient: number;
     categoryOffset: number;
     categoryPeerCount: number;
     logTvl: number;
     growthInput: number;
     ageInput: number;
+    chainsInput: number;
+    ethereumInput: number;
+    curvatureInput: number;
     predictedLogMcap: number;
     uncappedValueUsd: number;
     capUsd: number;
@@ -216,11 +263,19 @@ const WRAPPED_STAKED_WORD = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
 const DERIVATIVE_PRODUCT_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC']);
 const REPEATED_CV_SEEDS = [11, 29, 47, 71, 97];
+const ODDS_PRIOR_STRENGTH = 12;
+const RANK_BOOTSTRAP_DRAWS = 400;
+const RANK_BOOTSTRAP_SEED = 0xC0FFEE;
 
 // Bounded pre-token overlays, deliberately small so they tilt ranks without overwhelming the fitted size curve.
 // Positive growth is a momentum premium; the negative age coefficient is a freshness premium observed out-of-fold.
+// The three structural candidates are fixed hypotheses too: validation may reject them, but their sign and scale
+// are never tuned per protocol or hidden inside the fitted size slope.
 const GROWTH_TILT_COEFFICIENT = 0.25;
 const AGE_DECAY_COEFFICIENT = -0.05;
+const CHAIN_REACH_COEFFICIENT = 0.04;
+const ETHEREUM_PRESENCE_COEFFICIENT = 0.04;
+const SIZE_CURVATURE_COEFFICIENT = -0.04;
 
 export function parseSnapshot(text: string): Snapshot {
   const raw = JSON.parse(text) as Snapshot;
@@ -424,10 +479,27 @@ function ageInput(p: SnapshotProtocol, asOf: string, medianAgeDays: number): num
   return Math.log1p(Math.max(0, age)) / Math.log1p(3650);
 }
 
-export function featureVector(p: SnapshotProtocol, asOf: string, terms: CandidateTerm[], medianAgeDays: number): number[] {
+function chainCountInput(p: SnapshotProtocol): number {
+  return Math.log1p(Math.min(32, Math.max(0, p.chains.length))) / Math.log1p(32);
+}
+
+function ethereumInput(p: SnapshotProtocol): number {
+  return p.chains.some((chain) => chain.toLowerCase() === 'ethereum') ? 1 : 0;
+}
+
+function curvatureInput(p: SnapshotProtocol, medianLogTvl: number, scaleLogTvl: number): number {
+  const z = (Math.log(Math.max(1, p.tvl_usd)) - medianLogTvl) / Math.max(1e-9, scaleLogTvl);
+  const bounded = Math.max(-2.5, Math.min(2.5, z));
+  return bounded * bounded;
+}
+
+export function featureVector(p: SnapshotProtocol, asOf: string, terms: CandidateTerm[], medianAgeDays: number, medianLogTvl = Math.log(Math.max(1, p.tvl_usd)), scaleLogTvl = 1): number[] {
   const features = [1, Math.log(Math.max(1, p.tvl_usd))];
   if (terms.includes('growth')) features.push(growthInput(p));
   if (terms.includes('age')) features.push(ageInput(p, asOf, medianAgeDays));
+  if (terms.includes('chains')) features.push(chainCountInput(p));
+  if (terms.includes('ethereum')) features.push(ethereumInput(p));
+  if (terms.includes('curvature')) features.push(curvatureInput(p, medianLogTvl, scaleLogTvl));
   return features;
 }
 
@@ -448,11 +520,17 @@ export function fitPipeline(examples: TrainingExample[], asOf: string, terms: Ca
     category: example.category,
     residual: example.y - dot(x[i]!, coefficients),
   }));
+  const logTvls = protocols.map((p) => Math.log(Math.max(1, p.tvl_usd)));
+  const medianLogTvl = median(logTvls);
+  const logDeviations = logTvls.map((value) => Math.abs(value - medianLogTvl));
+  const scaleLogTvl = Math.max(0.5, 1.4826 * median(logDeviations));
   return {
     coefficients,
     terms: terms.slice(),
     method,
     medianAgeDays,
+    medianLogTvl,
+    scaleLogTvl,
     categoryOffsets: shrinkCategoryOffsets(residualRows),
     capUsd: Math.max(...examples.map((example) => example.actualUsd)),
   };
@@ -465,8 +543,11 @@ export function predictLogMcap(fit: PipelineFit, p: SnapshotProtocol, asOf: stri
   const offset = fit.categoryOffsets.get(category);
   const growthTilt = fit.terms.includes('growth') ? GROWTH_TILT_COEFFICIENT * growthInput(p) : 0;
   const ageTilt = fit.terms.includes('age') ? AGE_DECAY_COEFFICIENT * ageInput(p, asOf, fit.medianAgeDays) : 0;
+  const chainsTilt = fit.terms.includes('chains') ? CHAIN_REACH_COEFFICIENT * chainCountInput(p) : 0;
+  const ethereumTilt = fit.terms.includes('ethereum') ? ETHEREUM_PRESENCE_COEFFICIENT * ethereumInput(p) : 0;
+  const curvatureTilt = fit.terms.includes('curvature') ? SIZE_CURVATURE_COEFFICIENT * curvatureInput(p, fit.medianLogTvl, fit.scaleLogTvl) : 0;
   return {
-    logMcap: base + (offset?.offset ?? 0) + growthTilt + ageTilt,
+    logMcap: base + (offset?.offset ?? 0) + growthTilt + ageTilt + chainsTilt + ethereumTilt + curvatureTilt,
     categoryOffset: offset?.offset ?? 0,
     categoryPeerCount: offset?.n ?? 0,
     base,
@@ -477,16 +558,51 @@ export function predictMcapUsd(fit: PipelineFit, p: SnapshotProtocol, asOf: stri
   return Math.min(fit.capUsd, Math.exp(predictLogMcap(fit, p, asOf).logMcap));
 }
 
+function factorOf(pair: ValidationPair): number {
+  return pair.predicted >= pair.actual ? pair.predicted / pair.actual : pair.actual / pair.predicted;
+}
+
+function averageRanks(values: number[]): number[] {
+  const order = values.map((value, index) => ({ value, index })).sort((a, b) => a.value - b.value || a.index - b.index);
+  const ranks = Array(values.length).fill(0);
+  let at = 0;
+  while (at < order.length) {
+    let end = at + 1;
+    while (end < order.length && order[end]!.value === order[at]!.value) end++;
+    const rank = (at + 1 + end) / 2;
+    for (let i = at; i < end; i++) ranks[order[i]!.index] = rank;
+    at = end;
+  }
+  return ranks;
+}
+
+function spearmanCorrelation(actual: number[], predicted: number[]): number {
+  if (actual.length < 2) return 0;
+  const ar = averageRanks(actual);
+  const pr = averageRanks(predicted);
+  const meanA = ar.reduce((a, b) => a + b, 0) / ar.length;
+  const meanP = pr.reduce((a, b) => a + b, 0) / pr.length;
+  let numerator = 0;
+  let aa = 0;
+  let pp = 0;
+  for (let i = 0; i < ar.length; i++) {
+    const da = ar[i]! - meanA;
+    const dp = pr[i]! - meanP;
+    numerator += da * dp;
+    aa += da * da;
+    pp += dp * dp;
+  }
+  return aa > 0 && pp > 0 ? numerator / Math.sqrt(aa * pp) : 0;
+}
+
 export function validationMetrics(pairs: ValidationPair[]): ValidationMetrics {
   const clean = pairs.filter((pair) => pair.actual > 0 && pair.predicted > 0 && Number.isFinite(pair.actual) && Number.isFinite(pair.predicted));
   const absUsd = clean.map((pair) => Math.abs(pair.predicted - pair.actual));
   const sqUsd = clean.map((pair) => (pair.predicted - pair.actual) ** 2);
   const absLog = clean.map((pair) => Math.abs(Math.log10(pair.predicted / pair.actual)));
   const sqLog = absLog.map((value) => value ** 2);
-  const within = (multiple: number) => clean.filter((pair) => {
-    const ratio = pair.predicted >= pair.actual ? pair.predicted / pair.actual : pair.actual / pair.predicted;
-    return ratio <= multiple;
-  }).length / Math.max(1, clean.length);
+  const factors = clean.map(factorOf);
+  const within = (multiple: number) => clean.filter((pair) => factorOf(pair) <= multiple).length / Math.max(1, clean.length);
   const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / Math.max(1, values.length);
   return {
     count: clean.length,
@@ -494,19 +610,32 @@ export function validationMetrics(pairs: ValidationPair[]): ValidationMetrics {
     rmseUsd: Math.sqrt(mean(sqUsd)),
     medaeLog10: median(absLog),
     rmseLog10: Math.sqrt(mean(sqLog)),
+    factorMiss: Math.exp(mean(factors.map((factor) => Math.log(factor)))),
+    spearman: spearmanCorrelation(clean.map((pair) => pair.actual), clean.map((pair) => pair.predicted)),
     within2x: within(2),
     within5x: within(5),
   };
 }
 
+function pairWithMeta(example: TrainingExample, predicted: number): ValidationPair {
+  return {
+    actual: example.actualUsd,
+    predicted,
+    slug: example.protocol.slug,
+    name: example.protocol.name,
+    category: example.category,
+    tvlUsd: example.protocol.tvl_usd,
+  };
+}
+
 function baselinePairs(train: TrainingExample[], test: TrainingExample[]): ValidationPair[] {
   const center = median(train.map((example) => example.actualUsd));
-  return test.map((example) => ({ actual: example.actualUsd, predicted: center }));
+  return test.map((example) => pairWithMeta(example, center));
 }
 
 function modelPairs(train: TrainingExample[], test: TrainingExample[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): ValidationPair[] {
   const fit = fitPipeline(train, asOf, terms, method);
-  return test.map((example) => ({ actual: example.actualUsd, predicted: predictMcapUsd(fit, example.protocol, asOf) }));
+  return test.map((example) => pairWithMeta(example, predictMcapUsd(fit, example.protocol, asOf)));
 }
 
 function evaluateSplit(train: TrainingExample[], test: TrainingExample[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): { model: ValidationPair[]; baseline: ValidationPair[] } {
@@ -538,7 +667,18 @@ function selectTermsByLeaveOneOut(examples: TrainingExample[], asOf: string): Te
   const baseOls = looMetrics(examples, asOf, [], 'ols');
   const baseHuber = looMetrics(examples, asOf, [], 'huber');
   const method: RegressionMethod = baseHuber.medaeLog10 < baseOls.medaeLog10 ? 'huber' : 'ols';
-  const candidates: CandidateTerm[][] = [[], ['growth'], ['age'], ['growth', 'age']];
+  const candidates: CandidateTerm[][] = [
+    [],
+    ['growth'],
+    ['age'],
+    ['chains'],
+    ['ethereum'],
+    ['curvature'],
+    ['growth', 'age'],
+    ['growth', 'age', 'chains'],
+    ['growth', 'age', 'ethereum'],
+    ['growth', 'age', 'curvature'],
+  ];
   const evaluated = candidates.map((terms) => ({ terms, metrics: looMetrics(examples, asOf, terms, method) }));
   const base = evaluated.find((trial) => trial.terms.length === 0)!;
   // Select the lowest LOO medAE among models whose RMSE is within 0.002 dex of the base model.
@@ -575,9 +715,9 @@ function selectTermsByLeaveOneOut(examples: TrainingExample[], asOf: string): Te
     methodComparison: { olsMedaeLog10: baseOls.medaeLog10, huberMedaeLog10: baseHuber.medaeLog10, chosen: method },
     terms: selectedTerms.slice(),
     kept: selectedTerms.slice(),
-    rejected: (['growth', 'age'] as CandidateTerm[]).filter((term) => !selectedTerms.includes(term)),
+    rejected: (['growth', 'age', 'chains', 'ethereum', 'curvature'] as CandidateTerm[]).filter((term) => !selectedTerms.includes(term)),
     trials,
-    criterion: `size curve is fitted regression; bounded overlays growth×${GROWTH_TILT_COEFFICIENT} and age×${AGE_DECAY_COEFFICIENT} are kept only when their combination improves guarded leave-one-out medAE`,
+    criterion: `size curve is fitted regression; bounded overlays growth×${GROWTH_TILT_COEFFICIENT}, age×${AGE_DECAY_COEFFICIENT}, chains×${CHAIN_REACH_COEFFICIENT}, ethereum×${ETHEREUM_PRESENCE_COEFFICIENT}, and curvature×${SIZE_CURVATURE_COEFFICIENT} are kept only when their combination improves guarded leave-one-out medAE`,
   };
 }
 
@@ -638,17 +778,74 @@ function walkForwardValidation(examples: TrainingExample[], asOf: string, terms:
   return { model: validationMetrics(model), baseline: validationMetrics(baseline), windows, datedCount: dated.length, omittedNoDate };
 }
 
+function compactUsd(value: number): string {
+  if (value >= 1e9) return `$${(value / 1e9).toFixed(1)}B`;
+  if (value >= 1e6) return `$${(value / 1e6).toFixed(0)}M`;
+  return `$${(value / 1e3).toFixed(0)}K`;
+}
+
+function validationLimits(pairs: ValidationPair[]): ValidationLimits {
+  const usable = pairs.filter((pair) => pair.tvlUsd !== undefined && pair.tvlUsd > 0 && pair.actual > 0 && pair.predicted > 0)
+    .sort((a, b) => a.tvlUsd! - b.tvlUsd! || a.slug!.localeCompare(b.slug!));
+  const decileCount = Math.min(10, Math.max(1, Math.floor(usable.length / 8)));
+  const buckets: ValidationPair[][] = Array.from({ length: decileCount }, () => []);
+  usable.forEach((pair, index) => {
+    const bucket = Math.min(decileCount - 1, Math.floor(index * decileCount / usable.length));
+    buckets[bucket]!.push(pair);
+  });
+  const deciles = buckets.map((bucket, index) => {
+    const factors = bucket.map(factorOf);
+    const meanLog = factors.reduce((sum, factor) => sum + Math.log(factor), 0) / Math.max(1, factors.length);
+    const minTvlUsd = Math.min(...bucket.map((pair) => pair.tvlUsd!));
+    const maxTvlUsd = Math.max(...bucket.map((pair) => pair.tvlUsd!));
+    return {
+      decile: index + 1,
+      count: bucket.length,
+      minTvlUsd,
+      maxTvlUsd,
+      factorMiss: Math.exp(meanLog),
+      label: `${compactUsd(minTvlUsd)}–${compactUsd(maxTvlUsd)} TVL`,
+    };
+  }).filter((decile) => decile.count > 0);
+  const worstDecile = deciles.slice().sort((a, b) => b.factorMiss - a.factorMiss || a.decile - b.decile)[0] ?? {
+    decile: 0,
+    count: 0,
+    minTvlUsd: 0,
+    maxTvlUsd: 0,
+    factorMiss: 1,
+    label: 'no priced validation rows',
+  };
+  const worstMisses = usable.map((pair) => {
+    const factorMiss = factorOf(pair);
+    return {
+      slug: pair.slug!,
+      name: pair.name!,
+      category: pair.category ?? 'Uncategorized',
+      actualUsd: pair.actual,
+      predictedUsd: pair.predicted,
+      factorMiss,
+      direction: pair.predicted >= pair.actual ? 'over' as const : 'under' as const,
+    };
+  }).sort((a, b) => b.factorMiss - a.factorMiss || a.slug.localeCompare(b.slug)).slice(0, 5);
+  return { deciles, worstDecile, worstMisses };
+}
+
 export function validateValuationModel(comparables: SnapshotProtocol[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): ValidationSuite {
   const examples = trainingExamples(comparables);
   const looPairs = leaveOneOutPairs(examples, asOf, terms, method);
   const repeated = repeatedFiveFold(examples, asOf, terms, method);
   const walk = walkForwardValidation(examples, asOf, terms, method);
+  // A flat baseline has no cross-sectional ranking skill inside any evaluation fold.
+  // Pooling the tiny changes in each fold's median would manufacture spurious positive or
+  // negative rank correlation, so its Spearman score is reported as the no-skill value zero.
+  const noRankSkill = (metrics: ValidationMetrics): ValidationMetrics => ({ ...metrics, spearman: 0 });
   return {
-    loo: { model: validationMetrics(looPairs.model), baseline: validationMetrics(looPairs.baseline) },
-    repeated5fold: repeated,
-    walkForward: walk,
-    baseline: 'flat median market cap of each training fold',
-    units: 'medAE and RMSE are reported both in dollars and in log10 market-cap error (dex); within-2x and within-5x are held-out ratio hit rates',
+    loo: { model: validationMetrics(looPairs.model), baseline: noRankSkill(validationMetrics(looPairs.baseline)) },
+    repeated5fold: { ...repeated, baseline: noRankSkill(repeated.baseline) },
+    walkForward: { ...walk, baseline: noRankSkill(walk.baseline) },
+    limits: validationLimits(looPairs.model),
+    baseline: 'flat median market cap of each training fold; baseline Spearman is fixed at zero because a constant-per-fold predictor has no within-fold ranking skill',
+    units: 'medAE and RMSE are reported both in dollars and in log10 market-cap error (dex); factor miss is the geometric mean of max(predicted/actual, actual/predicted); Spearman is the tie-aware rank correlation; within-2x and within-5x are held-out ratio hit rates',
   };
 }
 
@@ -681,9 +878,13 @@ export function fitValuationCurve(comparables: SnapshotProtocol[], asOf: string)
     sizeCoefficient: pipeline.coefficients[1]!,
     growthCoefficient: selection.terms.includes('growth') ? GROWTH_TILT_COEFFICIENT : 0,
     ageCoefficient: selection.terms.includes('age') ? AGE_DECAY_COEFFICIENT : 0,
+    chainsCoefficient: selection.terms.includes('chains') ? CHAIN_REACH_COEFFICIENT : 0,
+    ethereumCoefficient: selection.terms.includes('ethereum') ? ETHEREUM_PRESENCE_COEFFICIENT : 0,
+    curvatureCoefficient: selection.terms.includes('curvature') ? SIZE_CURVATURE_COEFFICIENT : 0,
     comparablesCount: examples.length,
     selection,
     residualBand: { p25, p75, median: center },
+    outOfFoldResiduals: residuals,
     categoryOffsetList: [...pipeline.categoryOffsets.values()].sort((a, b) => a.category.localeCompare(b.category)),
     comparables: comparablesPoints,
   };
@@ -720,16 +921,19 @@ export function estimateLaunchOdds(snapshot: Snapshot): LaunchOddsModel {
       total: rows.length,
       live,
       share: rows.length ? live / rows.length : 0,
-      smoothedShare: rows.length ? (live + 2) / (rows.length + 4) : 0,
+      smoothedShare: 0,
     };
   });
-  const pooledShare = universeRows.length ? (liveTotal + 2) / (universeRows.length + 4) : 0.3;
+  const pooledShare = universeRows.length ? liveTotal / universeRows.length : 0.3;
+  for (const band of bands) {
+    band.smoothedShare = band.total ? (band.live + ODDS_PRIOR_STRENGTH * pooledShare) / (band.total + ODDS_PRIOR_STRENGTH) : pooledShare;
+  }
   return {
     bands,
     pooledShare,
     universe: snapshot.protocols.filter((p) => rankingExclusionReasons(p).length === 0).length,
     datedUniverse: universeRows.length,
-    caveat: 'Cross-sectional recorded-token share by listing-age band, smoothed as (live+2)/(total+4). It is a probability proxy for economics, not a launch forecast, and never enters implied value.',
+    caveat: `Cross-sectional recorded-token share by listing-age band, shrunk toward the pooled rate with ${ODDS_PRIOR_STRENGTH} prior observations. It is a probability proxy for economics, not a launch forecast, and never enters implied value.`,
   };
 }
 
@@ -766,17 +970,26 @@ export function scorePreTokenProtocol(p: SnapshotProtocol, asOf: string, fit: Fi
     value_p25_usd: Math.min(p25, p75),
     value_p75_usd: Math.max(p25, p75),
     token_record_share: share,
+    odds: share,
     probability_weighted_ev_usd: Math.max(1, Math.round(cappedValue * share)),
+    rank_p05: 0,
+    rank_p95: 0,
     valuation: {
       intercept: fit.intercept,
       sizeCoefficient: fit.sizeCoefficient,
       growthCoefficient: fit.growthCoefficient,
       ageCoefficient: fit.ageCoefficient,
+      chainsCoefficient: fit.chainsCoefficient,
+      ethereumCoefficient: fit.ethereumCoefficient,
+      curvatureCoefficient: fit.curvatureCoefficient,
       categoryOffset: prediction.categoryOffset,
       categoryPeerCount: prediction.categoryPeerCount,
       logTvl: Math.log(Math.max(1, p.tvl_usd)),
       growthInput: growthInput(p),
       ageInput: ageInput(p, asOf, fit.medianAgeDays),
+      chainsInput: chainCountInput(p),
+      ethereumInput: ethereumInput(p),
+      curvatureInput: curvatureInput(p, fit.medianLogTvl, fit.scaleLogTvl),
       predictedLogMcap: prediction.logMcap,
       uncappedValueUsd: uncapped,
       capUsd: fit.capUsd,
@@ -784,6 +997,41 @@ export function scorePreTokenProtocol(p: SnapshotProtocol, asOf: string, fit: Fi
     },
     categoryPeers: categoryPeersFor(fit, p),
   };
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function assignBootstrapRankIntervals(rows: ScoredRadarRow[], residuals: number[], capUsd: number): void {
+  if (!rows.length || !residuals.length) return;
+  const center = median(residuals);
+  const centered = residuals.map((residual) => residual - center).filter((residual) => Number.isFinite(residual));
+  if (!centered.length) return;
+  const random = mulberry32(RANK_BOOTSTRAP_SEED);
+  const draws = rows.map(() => [] as number[]);
+  for (let draw = 0; draw < RANK_BOOTSTRAP_DRAWS; draw++) {
+    const values = rows.map((row, index) => {
+      const residual = centered[Math.floor(random() * centered.length)]!;
+      const value = Math.min(capUsd, Math.exp(row.valuation.predictedLogMcap + residual));
+      return { index, value, slug: row.slug };
+    }).sort((a, b) => b.value - a.value || a.slug.localeCompare(b.slug));
+    values.forEach((entry, position) => draws[entry.index]!.push(position + 1));
+  }
+  rows.forEach((row, index) => {
+    const ordered = draws[index]!.slice().sort((a, b) => a - b);
+    const lo = Math.max(1, Math.round(quantile(ordered, 0.05)));
+    const hi = Math.min(rows.length, Math.round(quantile(ordered, 0.95)));
+    row.rank_p05 = Math.min(lo, hi);
+    row.rank_p95 = Math.max(lo, hi);
+  });
 }
 
 function liveTokenRows(snapshot: Snapshot): LiveTokenRow[] {
@@ -810,6 +1058,7 @@ export function buildRadar(snapshot: Snapshot): RadarResult {
   const rows = ledger.rankable.map((p) => scorePreTokenProtocol(p, snapshot.as_of, fit, launchOdds, watchlist))
     .sort((a, b) => b.implied_value_usd - a.implied_value_usd || a.slug.localeCompare(b.slug));
   rows.forEach((row, index) => { row.rank = index + 1; });
+  assignBootstrapRankIntervals(rows, fit.outOfFoldResiduals, fit.capUsd);
   return {
     as_of: snapshot.as_of,
     source: snapshot.source,

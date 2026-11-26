@@ -100,7 +100,7 @@ for (const name of shots) {
   if (dim.type !== 'jpeg' && dim.type !== 'png') fail(`${name} is not PNG/JPEG`);
   if (size > 512 * 1024) fail(`${name} is ${size} bytes`);
   if (Math.max(dim.width, dim.height) > 1440 || Math.min(dim.width, dim.height) < 800) fail(`${name} dimensions ${dim.width}x${dim.height}`);
-  if (size < 300 * 1024 || size > 350 * 1024) warn(`${name} is ${(size / 1024).toFixed(1)} KiB, outside the 300-350 KiB target`);
+  if (size < 230 * 1024 || size > 250 * 1024) warn(`${name} is ${(size / 1024).toFixed(1)} KiB, outside the 230-250 KiB target`);
   note(`${name}: ${dim.width}x${dim.height}, ${(size / 1024).toFixed(1)} KiB`);
 }
 
