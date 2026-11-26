@@ -35,8 +35,13 @@ test('farm economics expose a complete cost, time, break-even, probability, and 
   assert.ok(plan.timing.setupMinutes > 0);
   assert.ok(plan.timing.weeklyMinutes > 0);
   assert.ok(plan.timing.weeklySessions >= 1);
-  assert.match(plan.scenario, /6%.*30%/);
+  assert.match(plan.scenario, /6%.*12%.*\$50M/);
+  assert.equal(plan.probabilityWeightedSliceUsd, plan.expectedSliceUsd);
+  assert.ok(plan.valueIfLaunchedSliceUsd > plan.expectedSliceUsd, 'conditional upside should exceed EV-weighted slice when odds are below one');
+  assert.ok(plan.assumptions.activityWeight > 1);
+  assert.ok(plan.assumptions.contestedTvlUsd <= 50_000_000);
   assert.match(plan.steps.at(-1)!, /net\/h/i);
   assert.match(plan.steps.at(-1)!, /break-even/i);
   assert.match(plan.steps.at(-1)!, /pro-rata/i);
+  assert.match(plan.steps.at(-1)!, /EV-weighted/i);
 });

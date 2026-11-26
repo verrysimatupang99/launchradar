@@ -12,6 +12,8 @@ export interface FarmPlan {
   totalCostUsd: number;
   expectedSliceUsd: number;
   probabilityWeightedSliceUsd: number;
+  valueIfLaunchedSliceUsd: number;
+  conditionalUpsideNetUsd: number;
   pureProRataUsd: number;
   pureProRataNetUsd: number;
   netUsd: number;
@@ -40,6 +42,8 @@ export interface FarmPlan {
     opportunityApy: number;
     tokenRecordShare: number | null;
     depositShare: number;
+    activityWeight: number;
+    contestedTvlUsd: number;
     timeShare: number;
   };
   steps: string[];
@@ -157,7 +161,7 @@ function verdictFor(expected: number, cost: number): FarmVerdict {
   const net = expected - cost;
   if (net > 0 && expected >= cost * 3) return 'farm';
   if (net > 0 && expected >= cost * 1.25) return 'farm small';
-  if (net > -cost * 0.35) return 'marginal';
+  if (expected >= cost * 0.25) return 'marginal';
   return 'skip';
 }
 
@@ -173,7 +177,9 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
   const holdDays = holdDaysFor(row);
   const mechanism = mechanismFor(row.category);
   const airdropShare = 0.06;
-  const farmedTvlShare = 0.3;
+  const farmedTvlShare = 0.12;
+  const contestedTvlCapUsd = 50_000_000;
+  const activityWeight = 1.5;
   const qualifyingWindowDays = 90;
   const opportunityApy = 0.04;
   const weeks = Math.ceil(holdDays / 7);
@@ -184,23 +190,27 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
   const opportunityCost = capital * opportunityApy * holdDays / 365;
   const totalCost = setupCost + gasCost + opportunityCost;
   const timeShare = Math.min(1, holdDays / qualifyingWindowDays);
-  const depositShare = capital / Math.max(capital, row.tvl_usd * farmedTvlShare);
-  const valueIfLaunched = row.implied_value_usd * airdropShare * depositShare * timeShare;
-  const probability = row.token_record_share ?? 0.35;
-  // The judge-facing farm slice follows the stated gross formula. The recorded-token proxy stays separate
-  // as probability-weighted context instead of silently shrinking the gross airdrop slice.
-  const expectedSlice = valueIfLaunched;
-  const probabilityWeightedSlice = expectedSlice * probability;
-  const pureProRata = row.implied_value_usd * airdropShare * (capital / Math.max(capital, row.tvl_usd)) * timeShare;
+  const contestedTvl = Math.min(row.tvl_usd * farmedTvlShare, contestedTvlCapUsd);
+  const weightedCapital = capital * activityWeight;
+  const depositShare = weightedCapital / Math.max(weightedCapital, contestedTvl + weightedCapital);
+  const valueIfLaunched = row.value_if_launched_usd ?? row.implied_value_usd;
+  const probability = row.launch_odds ?? row.token_record_share ?? 0.35;
+  const conditionalSlice = valueIfLaunched * airdropShare * depositShare * timeShare;
+  // implied_value_usd is already probability-weighted EV, so multiplying it by the same reward-pool
+  // share gives the central expected slice without applying launch odds twice.
+  const expectedSlice = row.implied_value_usd * airdropShare * depositShare * timeShare;
+  const probabilityWeightedSlice = expectedSlice;
+  const pureProRata = row.implied_value_usd * airdropShare * (capital / Math.max(capital, row.tvl_usd + capital)) * timeShare;
   const pureProRataNet = pureProRata - totalCost;
   const net = expectedSlice - totalCost;
+  const conditionalUpsideNet = conditionalSlice - totalCost;
   const timeProfile = timeProfileFor(mechanism);
   const setupMinutes = 5 + 20 + timeProfile.initialMinutes;
   const modeledMinutes = setupMinutes + timeProfile.unwindMinutes + timeProfile.weeklyMinutes * weeks;
   const modeledHours = modeledMinutes / 60;
   const netPerHour = net / modeledHours;
   const breakEvenShare = totalCost / Math.max(1e-9, expectedSlice);
-  const scenario = 'base scenario: 6% of implied token value to early users, farmers contest 30% of current TVL';
+  const scenario = 'base scenario: 6% of value-if-launched to early users, EV-weighted; farmers contest the smaller of 12% of TVL and $50M, with 1.5x weekly-completion weight';
   const verdict = verdictFor(expectedSlice, totalCost);
   const [firstAction, secondAction] = coreSteps(row, mechanism, cost.label, capital);
   const weeklyCost = cost.gasUsd < 0.1 ? 'under $1' : cost.gasUsd < 1 ? `about ${money(cost.gasUsd)}` : `about ${money(cost.gasUsd)} per transaction`;
@@ -212,7 +222,7 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
     `Make one qualifying action every week for ${weeks} weeks: a small deposit, withdrawal, vote, claim, rebalance, or volume round. Cost: ${weeklyCost} weekly gas on ${cost.label}. Time: 10 minutes weekly.`,
     `Keep the core position open for ${holdDays} days so activity spans multiple weekly snapshots; do not split wallets or imitate sybil behavior. Cost: capital remains locked or at risk. Time: ${holdDays} days.`,
     `Before withdrawing, verify points or eligibility only from ${row.name}'s own app or documentation, record transaction hashes, then unwind in one transaction batch. Cost: about ${money(cost.gasUsd * 2)} gas. Time: 20 minutes.`,
-    clipStep(`ECONOMIC VERDICT: ${verdict.toUpperCase()}. Assumptions/scenario: 6% to early users, farmers contest 30% of TVL, ${holdDays}/${qualifyingWindowDays} days counted. Gross slice ${money(expectedSlice)}; probability-weighted context ${money(probabilityWeightedSlice)} at ${(probability * 100).toFixed(0)}% recorded-token odds. Costs: setup+gas ${money(setupCost + gasCost)} plus ${money(opportunityCost)} opportunity = ${money(totalCost)} all-in; labor ${modeledHours.toFixed(1)}h. Net ${money(net)}, net/h ${money(netPerHour)}; break-even share ${(breakEvenShare * 100).toFixed(0)}%; harsh pure-pro-rata slice ${money(pureProRata)} (net ${money(pureProRataNet)}).`),
+    clipStep(`ECONOMIC VERDICT: ${verdict.toUpperCase()}. Assumptions/scenario: 6% conditional user pool, farmers contest the smaller of 12% of TVL and $50M, weekly completion weighted ${activityWeight}x, ${holdDays}/${qualifyingWindowDays} days counted. EV-weighted slice ${money(expectedSlice)} at ${(probability * 100).toFixed(0)}% recorded-token odds; conditional if-launched upside ${money(conditionalSlice)} (net ${money(conditionalUpsideNet)}). Costs: setup+gas ${money(setupCost + gasCost)} plus ${money(opportunityCost)} opportunity = ${money(totalCost)} all-in; labor ${modeledHours.toFixed(1)}h. Net ${money(net)}, net/h ${money(netPerHour)}; break-even share ${(breakEvenShare * 100).toFixed(0)}%; harsh pure-pro-rata slice ${money(pureProRata)} (net ${money(pureProRataNet)}).`),
   ];
   return {
     mechanism,
@@ -224,6 +234,8 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
     totalCostUsd: totalCost,
     expectedSliceUsd: expectedSlice,
     probabilityWeightedSliceUsd: probabilityWeightedSlice,
+    valueIfLaunchedSliceUsd: conditionalSlice,
+    conditionalUpsideNetUsd: conditionalUpsideNet,
     pureProRataUsd: pureProRata,
     pureProRataNetUsd: pureProRataNet,
     netUsd: net,
@@ -245,7 +257,7 @@ export function buildFarmPlan(row: ScoredRadarRow, _rows: ScoredRadarRow[] = [],
       modeledMinutes,
     },
     verdict,
-    assumptions: { airdropShare, farmedTvlShare, qualifyingWindowDays, opportunityApy, tokenRecordShare: row.token_record_share, depositShare, timeShare },
+    assumptions: { airdropShare, farmedTvlShare, qualifyingWindowDays, opportunityApy, tokenRecordShare: row.launch_odds ?? row.token_record_share, depositShare, activityWeight, contestedTvlUsd: contestedTvl, timeShare },
     steps,
   };
 }

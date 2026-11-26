@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   ageDays,
+  boardChecksum,
+  buildBoardSelfCheck,
   buildRadar,
   classifyProtocol,
   classifySnapshotProtocols,
@@ -171,12 +173,12 @@ test('rank bootstrap intervals are deterministic, ordered, and within the board'
   }
 });
 
-test('each row surfaces the age-shrunk recorded-token odds without mixing them into implied value', () => {
+test('each row surfaces coherent recorded-token odds aliases and shrunk age evidence', () => {
   const radar = buildRadar(snapshot());
   for (const row of radar.rows) {
-    assert.equal(row.odds, row.token_record_share);
-    assert.ok(row.odds !== null && row.odds >= 0 && row.odds <= 1);
-    assert.equal(row.probability_weighted_ev_usd, Math.max(1, Math.round(row.implied_value_usd * row.odds)));
+    assert.equal(row.odds, row.launch_odds);
+    assert.equal(row.token_record_share, row.launch_odds);
+    assert.ok(row.launch_odds !== null && row.launch_odds >= 0 && row.launch_odds <= 1);
   }
   for (const band of radar.launchOdds.bands) {
     assert.ok(Math.abs(band.smoothedShare - radar.launchOdds.pooledShare) <= Math.abs(band.share - radar.launchOdds.pooledShare) + 1e-12);
@@ -187,4 +189,70 @@ test('classifySnapshotProtocols never excludes Project 0 through the version rul
   const rows = [protocol({ slug: 'project-0', name: 'Project 0' })];
   const ledger = classifySnapshotProtocols({ as_of: '2026-11-14', source: 'test', floor_usd: 1, protocols: rows, watchlist: [] });
   assert.equal(ledger.rankable.length, 1);
+});
+
+test('board implied value is exactly probability-weighted EV and rank follows EV', () => {
+  const radar = buildRadar(snapshot());
+  let previous = Infinity;
+  for (const row of radar.rows) {
+    assert.ok(Number.isSafeInteger(row.value_if_launched_usd) && row.value_if_launched_usd > 0);
+    assert.ok(row.launch_odds !== null && row.launch_odds > 0 && row.launch_odds <= 1);
+    assert.equal(row.implied_value_usd, Math.max(1, Math.round(row.value_if_launched_usd * row.launch_odds)));
+    assert.equal(row.probability_weighted_ev_usd, row.implied_value_usd);
+    assert.ok(row.implied_value_usd < row.value_if_launched_usd, `${row.slug} EV should differ from conditional value`);
+    assert.ok(row.implied_value_usd <= previous, `EV rises at ${row.slug}`);
+    previous = row.implied_value_usd;
+    assert.ok(row.value_p10_usd <= row.value_p25_usd);
+    assert.ok(row.value_p25_usd <= row.value_p75_usd);
+    assert.ok(row.value_p75_usd <= row.value_p90_usd);
+  }
+});
+
+test('odds model carries a gated Brier evidence ladder over base, age, category, size, and growth', () => {
+  const radar = buildRadar(snapshot());
+  const odds = radar.launchOdds;
+  assert.deepEqual(odds.trials.map((trial) => trial.label), ['base rate', 'base + age', 'base + age + category', 'base + age + category + size', 'base + age + category + size + growth']);
+  assert.equal(odds.trials[0]!.decision, 'base');
+  assert.ok(odds.kept.includes('age'));
+  assert.deepEqual(odds.terms, odds.kept);
+  for (const trial of odds.trials) {
+    assert.ok(Number.isFinite(trial.looBrier));
+    assert.ok(Number.isFinite(trial.walkForwardBrier));
+    assert.ok(['base', 'kept', 'rejected', 'not-selected'].includes(trial.decision));
+  }
+  assert.ok(odds.validation.loo.modelBrier < odds.validation.loo.baseBrier);
+  assert.ok(odds.validation.walkForward.modelBrier < odds.validation.walkForward.baseBrier);
+});
+
+test('range honesty reports measured P25-P75 and P10-P90 coverage on held-out rows', () => {
+  const radar = buildRadar(snapshot());
+  const honesty = radar.validation.rangeHonesty;
+  assert.equal(honesty.stated.interquartile, 0.5);
+  assert.equal(honesty.stated.outer, 0.8);
+  assert.equal(honesty.loo.count, radar.fit.comparablesCount);
+  assert.ok(honesty.loo.insideP25P75 > 0.4 && honesty.loo.insideP25P75 < 0.6, `P25-P75 share ${honesty.loo.insideP25P75}`);
+  assert.ok(honesty.loo.insideP10P90 > 0.7 && honesty.loo.insideP10P90 < 0.9, `P10-P90 share ${honesty.loo.insideP10P90}`);
+  assert.ok(honesty.walkForward.count > 0);
+  assert.ok(honesty.walkForward.insideP25P75 >= 0 && honesty.walkForward.insideP25P75 <= 1);
+  assert.match(honesty.calibration, /out-of-fold residuals/);
+});
+
+test('board self-check metadata is deterministic and the protocol accounting partitions the snapshot', () => {
+  const input = snapshot();
+  const radar = buildRadar(input);
+  const checksum = boardChecksum(radar.rows);
+  assert.match(checksum, /^[0-9a-f]{8}$/);
+  const altered = radar.rows.map((row, index) => index === 0 ? { ...row, implied_value_usd: row.implied_value_usd + 1 } : row);
+  assert.notEqual(boardChecksum(altered), checksum);
+  const check = buildBoardSelfCheck(radar.rows, input, radar.ledger);
+  assert.equal(check.impliedValueSumUsd, radar.rows.reduce((sum, row) => sum + row.implied_value_usd, 0));
+  assert.equal(check.checksum, checksum);
+  assert.equal(check.rowCount, radar.rows.length);
+  assert.equal(check.watchlistCovered, input.watchlist.length);
+  assert.equal(check.watchlistTotal, input.watchlist.length);
+  assert.equal(check.accounting.total, input.protocols.length);
+  assert.equal(check.accounting.groups.reduce((sum, group) => sum + group.count, 0), input.protocols.length);
+  for (const key of ['ranked-watchlist', 'ranked-early', 'ranked-off-list', 'priced-comparable', 'token-no-usable-cap', 'excluded-structural']) {
+    assert.ok(check.accounting.groups.some((group) => group.key === key), `missing accounting group ${key}`);
+  }
 });

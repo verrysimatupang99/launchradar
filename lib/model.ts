@@ -21,6 +21,7 @@ export interface Snapshot {
 
 export type ClassificationKind = 'priced-comparable' | 'rankable' | 'excluded';
 export type CandidateTerm = 'growth' | 'age' | 'chains' | 'ethereum' | 'curvature';
+export type OddsCandidateTerm = 'age' | 'category' | 'size' | 'growth';
 export type RegressionMethod = 'ols' | 'huber';
 
 export interface ProtocolClassification {
@@ -97,7 +98,7 @@ export interface FittedCurve extends PipelineFit {
   curvatureCoefficient: number;
   comparablesCount: number;
   selection: TermSelection;
-  residualBand: { p25: number; p75: number; median: number };
+  residualBand: { p10: number; p25: number; p75: number; p90: number; median: number; calibration: string };
   outOfFoldResiduals: number[];
   categoryOffsetList: CategoryOffset[];
   comparables: ComparablePoint[];
@@ -160,11 +161,25 @@ export interface ValidationLimits {
   worstMisses: ValidationMiss[];
 }
 
+export interface RangeCoverageSplit {
+  count: number;
+  insideP25P75: number;
+  insideP10P90: number;
+}
+
+export interface RangeHonesty {
+  stated: { interquartile: number; outer: number };
+  loo: RangeCoverageSplit;
+  walkForward: RangeCoverageSplit;
+  calibration: string;
+}
+
 export interface ValidationSuite {
   loo: { model: ValidationMetrics; baseline: ValidationMetrics };
   repeated5fold: { model: ValidationMetrics; baseline: ValidationMetrics; repetitions: number; folds: number; seeds: number[] };
   walkForward: { model: ValidationMetrics; baseline: ValidationMetrics; windows: number; datedCount: number; omittedNoDate: number };
   limits: ValidationLimits;
+  rangeHonesty: RangeHonesty;
   baseline: string;
   units: string;
 }
@@ -179,12 +194,61 @@ export interface LaunchOddsBand {
   smoothedShare: number;
 }
 
+export interface OddsGroupStatistic {
+  key: string;
+  total: number;
+  live: number;
+  share: number;
+  smoothedShare: number;
+  logitOffset: number;
+}
+
+export interface OddsTermTrial {
+  terms: OddsCandidateTerm[];
+  label: string;
+  looBrier: number;
+  walkForwardBrier: number;
+  decision: 'base' | 'kept' | 'rejected' | 'not-selected';
+  note: string;
+}
+
+export interface OddsValidationSplit {
+  count: number;
+  modelBrier: number;
+  baseBrier: number;
+}
+
 export interface LaunchOddsModel {
   bands: LaunchOddsBand[];
   pooledShare: number;
   universe: number;
   datedUniverse: number;
+  priorStrength: number;
+  terms: OddsCandidateTerm[];
+  kept: OddsCandidateTerm[];
+  rejected: OddsCandidateTerm[];
+  trials: OddsTermTrial[];
+  validation: {
+    loo: OddsValidationSplit;
+    walkForward: OddsValidationSplit & { windows: number; datedCount: number; omittedNoDate: number };
+  };
+  tables: Record<OddsCandidateTerm, OddsGroupStatistic[]>;
   caveat: string;
+}
+
+export interface LaunchOddsContribution {
+  term: OddsCandidateTerm;
+  key: string;
+  logitOffset: number;
+  total: number;
+  live: number;
+}
+
+export interface LaunchOddsDetail {
+  pooledShare: number;
+  logitPooled: number;
+  logit: number;
+  contributions: LaunchOddsContribution[];
 }
 
 export interface ScoredRadarRow {
@@ -200,8 +264,17 @@ export interface ScoredRadarRow {
   age_days: number | null;
   status: 'watchlist' | 'early';
   implied_value_usd: number;
+  value_if_launched_usd: number;
+  value_p10_usd: number;
   value_p25_usd: number;
   value_p75_usd: number;
+  value_p90_usd: number;
+  ev_p10_usd: number;
+  ev_p25_usd: number;
+  ev_p75_usd: number;
+  ev_p90_usd: number;
+  launch_odds: number | null;
+  launch_odds_detail: LaunchOddsDetail | null;
   token_record_share: number | null;
   odds: number | null;
   probability_weighted_ev_usd: number | null;
@@ -753,12 +826,12 @@ function repeatedFiveFold(examples: TrainingExample[], asOf: string, terms: Cand
   return { model: validationMetrics(model), baseline: validationMetrics(baseline), repetitions: REPEATED_CV_SEEDS.length, folds: 5, seeds: REPEATED_CV_SEEDS.slice() };
 }
 
-function walkForwardValidation(examples: TrainingExample[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): { model: ValidationMetrics; baseline: ValidationMetrics; windows: number; datedCount: number; omittedNoDate: number } {
+function walkForwardValidation(examples: TrainingExample[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): { modelPairs: ValidationPair[]; baselinePairs: ValidationPair[]; windows: number; datedCount: number; omittedNoDate: number } {
   const dated = examples.filter((example) => example.protocol.listed_at !== null)
     .sort((a, b) => (a.protocol.listed_at! < b.protocol.listed_at! ? -1 : a.protocol.listed_at! > b.protocol.listed_at! ? 1 : a.protocol.slug.localeCompare(b.protocol.slug)));
   const omittedNoDate = examples.length - dated.length;
-  const model: ValidationPair[] = [];
-  const baseline: ValidationPair[] = [];
+  const modelPairs: ValidationPair[] = [];
+  const baselinePairs: ValidationPair[] = [];
   let windows = 0;
   const initial = Math.max(24, Math.floor(dated.length * 0.35));
   const remaining = dated.length - initial;
@@ -771,11 +844,11 @@ function walkForwardValidation(examples: TrainingExample[], asOf: string, terms:
     const train = dated.slice(0, start);
     const test = dated.slice(start, end);
     const pairs = evaluateSplit(train, test, asOf, terms, method);
-    model.push(...pairs.model);
-    baseline.push(...pairs.baseline);
+    modelPairs.push(...pairs.model);
+    baselinePairs.push(...pairs.baseline);
     windows++;
   }
-  return { model: validationMetrics(model), baseline: validationMetrics(baseline), windows, datedCount: dated.length, omittedNoDate };
+  return { modelPairs, baselinePairs, windows, datedCount: dated.length, omittedNoDate };
 }
 
 function compactUsd(value: number): string {
@@ -830,11 +903,38 @@ function validationLimits(pairs: ValidationPair[]): ValidationLimits {
   return { deciles, worstDecile, worstMisses };
 }
 
-export function validateValuationModel(comparables: SnapshotProtocol[], asOf: string, terms: CandidateTerm[], method: RegressionMethod): ValidationSuite {
+function shareInsideBand(pairs: ValidationPair[], loResidual: number, hiResidual: number): number {
+  const clean = pairs.filter((pair) => pair.actual > 0 && pair.predicted > 0);
+  if (!clean.length) return 0;
+  const lo = Math.min(loResidual, hiResidual);
+  const hi = Math.max(loResidual, hiResidual);
+  return clean.filter((pair) => {
+    const residual = Math.log(pair.actual) - Math.log(pair.predicted);
+    return residual >= lo && residual <= hi;
+  }).length / clean.length;
+}
+
+function rangeCoverage(pairs: ValidationPair[], band: FittedCurve['residualBand']): RangeCoverageSplit {
+  const count = pairs.filter((pair) => pair.actual > 0 && pair.predicted > 0).length;
+  return {
+    count,
+    insideP25P75: shareInsideBand(pairs, band.p25, band.p75),
+    insideP10P90: shareInsideBand(pairs, band.p10, band.p90),
+  };
+}
+
+function emptyCoverage(): RangeCoverageSplit {
+  return { count: 0, insideP25P75: 0, insideP10P90: 0 };
+}
+
+export function validateValuationModel(comparables: SnapshotProtocol[], asOf: string, terms: CandidateTerm[], method: RegressionMethod, residualBand?: FittedCurve['residualBand']): ValidationSuite {
   const examples = trainingExamples(comparables);
   const looPairs = leaveOneOutPairs(examples, asOf, terms, method);
   const repeated = repeatedFiveFold(examples, asOf, terms, method);
   const walk = walkForwardValidation(examples, asOf, terms, method);
+  const walkModel = validationMetrics(walk.modelPairs);
+  const walkBaseline = validationMetrics(walk.baselinePairs);
+  const band = residualBand ?? null;
   // A flat baseline has no cross-sectional ranking skill inside any evaluation fold.
   // Pooling the tiny changes in each fold's median would manufacture spurious positive or
   // negative rank correlation, so its Spearman score is reported as the no-skill value zero.
@@ -842,11 +942,50 @@ export function validateValuationModel(comparables: SnapshotProtocol[], asOf: st
   return {
     loo: { model: validationMetrics(looPairs.model), baseline: noRankSkill(validationMetrics(looPairs.baseline)) },
     repeated5fold: { ...repeated, baseline: noRankSkill(repeated.baseline) },
-    walkForward: { ...walk, baseline: noRankSkill(walk.baseline) },
+    walkForward: { model: walkModel, baseline: noRankSkill(walkBaseline), windows: walk.windows, datedCount: walk.datedCount, omittedNoDate: walk.omittedNoDate },
     limits: validationLimits(looPairs.model),
+    rangeHonesty: band ? {
+      stated: { interquartile: 0.5, outer: 0.8 },
+      loo: rangeCoverage(looPairs.model, band),
+      walkForward: rangeCoverage(walk.modelPairs, band),
+      calibration: band.calibration,
+    } : {
+      stated: { interquartile: 0.5, outer: 0.8 },
+      loo: emptyCoverage(),
+      walkForward: emptyCoverage(),
+      calibration: 'no residual band supplied; coverage not measured',
+    },
     baseline: 'flat median market cap of each training fold; baseline Spearman is fixed at zero because a constant-per-fold predictor has no within-fold ranking skill',
     units: 'medAE and RMSE are reported both in dollars and in log10 market-cap error (dex); factor miss is the geometric mean of max(predicted/actual, actual/predicted); Spearman is the tie-aware rank correlation; within-2x and within-5x are held-out ratio hit rates',
   };
+}
+
+function residualShareInside(residuals: number[], lo: number, hi: number): number {
+  if (!residuals.length) return 0;
+  const loValue = Math.min(lo, hi);
+  const hiValue = Math.max(lo, hi);
+  return residuals.filter((residual) => residual >= loValue && residual <= hiValue).length / residuals.length;
+}
+
+function bandFrom(values: number[], center: number, calibration: string): FittedCurve['residualBand'] {
+  return {
+    p10: quantile(values, 0.1),
+    p25: quantile(values, 0.25),
+    p75: quantile(values, 0.75),
+    p90: quantile(values, 0.9),
+    median: center,
+    calibration,
+  };
+}
+
+function chooseResidualBand(residuals: number[]): FittedCurve['residualBand'] {
+  const center = median(residuals);
+  const centered = residuals.map((residual) => residual - center);
+  const centeredBand = bandFrom(centered, center, 'median-centered quantiles of leave-one-out out-of-fold residuals; measured coverage was within four percentage points of the stated bands, so no widening or shift was applied');
+  const iqrCoverage = residualShareInside(residuals, centeredBand.p25, centeredBand.p75);
+  const outerCoverage = residualShareInside(residuals, centeredBand.p10, centeredBand.p90);
+  if (Math.abs(iqrCoverage - 0.5) <= 0.04 && Math.abs(outerCoverage - 0.8) <= 0.04) return centeredBand;
+  return bandFrom(residuals, center, 'raw quantiles of leave-one-out out-of-fold residuals; the median-centered band missed its stated coverage by more than four percentage points, so the multipliers were recalibrated directly from those residuals');
 }
 
 export function fitValuationCurve(comparables: SnapshotProtocol[], asOf: string): FittedCurve {
@@ -856,9 +995,7 @@ export function fitValuationCurve(comparables: SnapshotProtocol[], asOf: string)
   const heldOut = leaveOneOutPairs(examples, asOf, selection.terms, selection.method).model;
   const residuals = heldOut.map((pair) => Math.log(pair.actual) - Math.log(pair.predicted));
   const center = median(residuals);
-  const centered = residuals.map((r) => r - center);
-  const p25 = quantile(centered, 0.25);
-  const p75 = quantile(centered, 0.75);
+  const residualBand = chooseResidualBand(residuals);
   const comparablesPoints = examples.map((example) => {
     const predicted = predictLogMcap(pipeline, example.protocol, asOf);
     return {
@@ -883,20 +1020,241 @@ export function fitValuationCurve(comparables: SnapshotProtocol[], asOf: string)
     curvatureCoefficient: selection.terms.includes('curvature') ? SIZE_CURVATURE_COEFFICIENT : 0,
     comparablesCount: examples.length,
     selection,
-    residualBand: { p25, p75, median: center },
+    residualBand,
     outOfFoldResiduals: residuals,
     categoryOffsetList: [...pipeline.categoryOffsets.values()].sort((a, b) => a.category.localeCompare(b.category)),
     comparables: comparablesPoints,
   };
 }
 
-function bandForAge(age: number | null, bands: LaunchOddsBand[], pooledShare: number): number {
-  if (age === null) return pooledShare;
-  const band = bands.find((b) => age >= b.minDays && (b.maxDays === null || age < b.maxDays));
-  return band ? band.smoothedShare : pooledShare;
+interface OddsObservation {
+  protocol: SnapshotProtocol;
+  liveToken: boolean;
+  ageDays: number | null;
+  ageBand: string;
+  category: string;
+  sizeBand: string;
+  growthBucket: string;
+}
+
+interface ProbabilityPair {
+  probability: number;
+  outcome: boolean;
+}
+
+const ODDS_TERM_ORDER: OddsCandidateTerm[] = ['age', 'category', 'size', 'growth'];
+const ODDS_KEEP_LOO_GAIN = 0.0005;
+const ODDS_KEEP_WALK_TOLERANCE = 0.002;
+
+function logit(probability: number): number {
+  const clamped = Math.min(0.999999, Math.max(0.000001, probability));
+  return Math.log(clamped / (1 - clamped));
+}
+
+function logistic(value: number): number {
+  return 1 / (1 + Math.exp(-value));
+}
+
+function oddsAgeBand(age: number | null): string {
+  if (age === null) return 'no date';
+  if (age < 180) return '<6m';
+  if (age < 365) return '6-12m';
+  if (age < 730) return '1-2y';
+  if (age < 1460) return '2-4y';
+  return '4y+';
+}
+
+function oddsSizeBand(tvlUsd: number): string {
+  if (tvlUsd >= 1_000_000_000) return '$1B+';
+  if (tvlUsd >= 100_000_000) return '$100M-1B';
+  if (tvlUsd >= 25_000_000) return '$25-100M';
+  return '<$25M';
+}
+
+function oddsGrowthBucket(change7d: number | null): string {
+  if (change7d === null) return 'unreported';
+  if (change7d >= 5) return 'up 5%+';
+  if (change7d >= 0) return 'up 0-5%';
+  if (change7d <= -5) return 'down 5%+';
+  return 'down 0-5%';
+}
+
+function oddsObservationFor(p: SnapshotProtocol, asOf: string): OddsObservation {
+  const age = ageDays(asOf, p.listed_at);
+  return {
+    protocol: p,
+    liveToken: isLiveToken(p),
+    ageDays: age,
+    ageBand: oddsAgeBand(age),
+    category: p.category ?? 'Uncategorized',
+    sizeBand: oddsSizeBand(p.tvl_usd),
+    growthBucket: oddsGrowthBucket(p.change_7d),
+  };
+}
+
+function oddsObservations(snapshot: Snapshot): OddsObservation[] {
+  return snapshot.protocols
+    .filter((p) => rankingExclusionReasons(p).length === 0)
+    .map((p) => oddsObservationFor(p, snapshot.as_of));
+}
+
+function oddsKey(observation: OddsObservation, term: OddsCandidateTerm): string {
+  if (term === 'age') return observation.ageBand;
+  if (term === 'category') return observation.category;
+  if (term === 'size') return observation.sizeBand;
+  return observation.growthBucket;
+}
+
+function emptyOddsTables(): Record<OddsCandidateTerm, OddsGroupStatistic[]> {
+  return { age: [], category: [], size: [], growth: [] };
+}
+
+function fitOddsTables(observations: OddsObservation[]): { pooledShare: number; tables: Record<OddsCandidateTerm, OddsGroupStatistic[]> } {
+  const pooledShare = observations.length ? observations.filter((observation) => observation.liveToken).length / observations.length : 0.5;
+  const tables = emptyOddsTables();
+  for (const term of ODDS_TERM_ORDER) {
+    const groups = new Map<string, { total: number; live: number }>();
+    for (const observation of observations) {
+      const key = oddsKey(observation, term);
+      if (!groups.has(key)) groups.set(key, { total: 0, live: 0 });
+      const group = groups.get(key)!;
+      group.total++;
+      if (observation.liveToken) group.live++;
+    }
+    tables[term] = [...groups.entries()].map(([key, group]) => {
+      const share = group.total ? group.live / group.total : 0;
+      const smoothedShare = group.total ? (group.live + ODDS_PRIOR_STRENGTH * pooledShare) / (group.total + ODDS_PRIOR_STRENGTH) : pooledShare;
+      return {
+        key,
+        total: group.total,
+        live: group.live,
+        share,
+        smoothedShare,
+        logitOffset: logit(smoothedShare) - logit(pooledShare),
+      };
+    }).sort((a, b) => a.key.localeCompare(b.key));
+  }
+  return { pooledShare, tables };
+}
+
+function lookupOddsStatistic(table: OddsGroupStatistic[], key: string): OddsGroupStatistic | null {
+  return table.find((statistic) => statistic.key === key) ?? null;
+}
+
+function predictOddsForObservation(observation: OddsObservation, pooledShare: number, tables: Record<OddsCandidateTerm, OddsGroupStatistic[]>, terms: OddsCandidateTerm[]): { share: number; detail: LaunchOddsDetail } {
+  let value = logit(pooledShare);
+  const contributions: LaunchOddsContribution[] = [];
+  for (const term of terms) {
+    const key = oddsKey(observation, term);
+    const statistic = lookupOddsStatistic(tables[term], key);
+    if (!statistic) continue;
+    value += statistic.logitOffset;
+    contributions.push({ term, key, logitOffset: statistic.logitOffset, total: statistic.total, live: statistic.live });
+  }
+  const share = Math.min(0.98, Math.max(0.02, logistic(value)));
+  return {
+    share,
+    detail: {
+      pooledShare,
+      logitPooled: logit(pooledShare),
+      logit: value,
+      contributions,
+    },
+  };
+}
+
+function brierScore(pairs: ProbabilityPair[]): number {
+  if (!pairs.length) return 0;
+  return pairs.reduce((sum, pair) => sum + (pair.probability - (pair.outcome ? 1 : 0)) ** 2, 0) / pairs.length;
+}
+
+function evaluateOddsLeaveOneOut(observations: OddsObservation[], terms: OddsCandidateTerm[]): OddsValidationSplit {
+  const model: ProbabilityPair[] = [];
+  const baseline: ProbabilityPair[] = [];
+  for (let index = 0; index < observations.length; index++) {
+    const train = observations.filter((_, trainIndex) => trainIndex !== index);
+    const fit = fitOddsTables(train);
+    const heldOut = observations[index]!;
+    model.push({ probability: predictOddsForObservation(heldOut, fit.pooledShare, fit.tables, terms).share, outcome: heldOut.liveToken });
+    baseline.push({ probability: fit.pooledShare, outcome: heldOut.liveToken });
+  }
+  return { count: model.length, modelBrier: brierScore(model), baseBrier: brierScore(baseline) };
+}
+
+function evaluateOddsWalkForward(observations: OddsObservation[], terms: OddsCandidateTerm[]): OddsValidationSplit & { windows: number; datedCount: number; omittedNoDate: number } {
+  const dated = observations.filter((observation) => observation.protocol.listed_at !== null)
+    .sort((a, b) => (a.protocol.listed_at! < b.protocol.listed_at! ? -1 : a.protocol.listed_at! > b.protocol.listed_at! ? 1 : a.protocol.slug.localeCompare(b.protocol.slug)));
+  const omittedNoDate = observations.length - dated.length;
+  const model: ProbabilityPair[] = [];
+  const baseline: ProbabilityPair[] = [];
+  let windows = 0;
+  const initial = Math.max(24, Math.floor(dated.length * 0.35));
+  const remaining = dated.length - initial;
+  const blocks = Math.min(5, remaining);
+  const blockSize = Math.floor(remaining / Math.max(1, blocks));
+  for (let block = 0; block < blocks; block++) {
+    const start = initial + block * blockSize;
+    const end = block === blocks - 1 ? dated.length : start + blockSize;
+    if (start >= end) continue;
+    const train = dated.slice(0, start);
+    const test = dated.slice(start, end);
+    const fit = fitOddsTables(train);
+    for (const observation of test) {
+      model.push({ probability: predictOddsForObservation(observation, fit.pooledShare, fit.tables, terms).share, outcome: observation.liveToken });
+      baseline.push({ probability: fit.pooledShare, outcome: observation.liveToken });
+    }
+    windows++;
+  }
+  return { count: model.length, modelBrier: brierScore(model), baseBrier: brierScore(baseline), windows, datedCount: dated.length, omittedNoDate };
+}
+
+function oddsTrialLabel(terms: OddsCandidateTerm[]): string {
+  return terms.length ? `base + ${terms.join(' + ')}` : 'base rate';
+}
+
+function selectOddsTerms(observations: OddsObservation[]): { terms: OddsCandidateTerm[]; trials: OddsTermTrial[]; loo: OddsValidationSplit; walkForward: OddsValidationSplit & { windows: number; datedCount: number; omittedNoDate: number } } {
+  const selected: OddsCandidateTerm[] = [];
+  const trials: OddsTermTrial[] = [];
+  let currentLoo = evaluateOddsLeaveOneOut(observations, []);
+  let currentWalk = evaluateOddsWalkForward(observations, []);
+  trials.push({
+    terms: [],
+    label: 'base rate',
+    looBrier: currentLoo.modelBrier,
+    walkForwardBrier: currentWalk.modelBrier,
+    decision: 'base',
+    note: 'reference: fold-specific pooled recorded-token rate with no covariates',
+  });
+  for (const candidate of ODDS_TERM_ORDER) {
+    const trialTerms = [...selected, candidate];
+    const loo = evaluateOddsLeaveOneOut(observations, trialTerms);
+    const walk = evaluateOddsWalkForward(observations, trialTerms);
+    const looGain = currentLoo.modelBrier - loo.modelBrier;
+    const walkGain = currentWalk.modelBrier - walk.modelBrier;
+    const keep = looGain > ODDS_KEEP_LOO_GAIN && walkGain > -ODDS_KEEP_WALK_TOLERANCE;
+    trials.push({
+      terms: trialTerms.slice(),
+      label: oddsTrialLabel(trialTerms),
+      looBrier: loo.modelBrier,
+      walkForwardBrier: walk.modelBrier,
+      decision: keep ? 'kept' : 'rejected',
+      note: keep
+        ? `kept: LOO Brier ${looGain.toFixed(4)} better than the prior nested model; walk-forward ${walkGain >= 0 ? `${walkGain.toFixed(4)} better` : `${Math.abs(walkGain).toFixed(4)} worse, inside tolerance`}`
+        : `rejected: LOO gain ${looGain.toFixed(4)} or walk-forward change ${walkGain.toFixed(4)} failed the pre-set gate`,
+    });
+    if (keep) {
+      selected.push(candidate);
+      currentLoo = loo;
+      currentWalk = walk;
+    }
+  }
+  return { terms: selected, trials, loo: currentLoo, walkForward: currentWalk };
 }
 
 export function estimateLaunchOdds(snapshot: Snapshot): LaunchOddsModel {
+  const observations = oddsObservations(snapshot);
+  const fit = fitOddsTables(observations);
+  const selection = selectOddsTerms(observations);
   const definitions = [
     { label: '<6m', minDays: 0, maxDays: 180 },
     { label: '6-12m', minDays: 180, maxDays: 365 },
@@ -904,37 +1262,36 @@ export function estimateLaunchOdds(snapshot: Snapshot): LaunchOddsModel {
     { label: '2-4y', minDays: 730, maxDays: 1460 },
     { label: '4y+', minDays: 1460, maxDays: null },
   ];
-  const universeRows = snapshot.protocols.filter((p) => {
-    if (rankingExclusionReasons(p).length > 0) return false;
-    return ageDays(snapshot.as_of, p.listed_at) !== null;
-  });
-  let liveTotal = 0;
+  const dated = observations.filter((observation) => observation.ageDays !== null);
   const bands = definitions.map((definition) => {
-    const rows = universeRows.filter((p) => {
-      const age = ageDays(snapshot.as_of, p.listed_at)!;
-      return age >= definition.minDays && (definition.maxDays === null || age < definition.maxDays);
-    });
-    const live = rows.filter(isLiveToken).length;
-    liveTotal += live;
+    const rows = dated.filter((observation) => observation.ageDays! >= definition.minDays && (definition.maxDays === null || observation.ageDays! < definition.maxDays));
+    const live = rows.filter((observation) => observation.liveToken).length;
     return {
       ...definition,
       total: rows.length,
       live,
       share: rows.length ? live / rows.length : 0,
-      smoothedShare: 0,
+      smoothedShare: rows.length ? (live + ODDS_PRIOR_STRENGTH * fit.pooledShare) / (rows.length + ODDS_PRIOR_STRENGTH) : fit.pooledShare,
     };
   });
-  const pooledShare = universeRows.length ? liveTotal / universeRows.length : 0.3;
-  for (const band of bands) {
-    band.smoothedShare = band.total ? (band.live + ODDS_PRIOR_STRENGTH * pooledShare) / (band.total + ODDS_PRIOR_STRENGTH) : pooledShare;
-  }
   return {
     bands,
-    pooledShare,
-    universe: snapshot.protocols.filter((p) => rankingExclusionReasons(p).length === 0).length,
-    datedUniverse: universeRows.length,
-    caveat: `Cross-sectional recorded-token share by listing-age band, shrunk toward the pooled rate with ${ODDS_PRIOR_STRENGTH} prior observations. It is a probability proxy for economics, not a launch forecast, and never enters implied value.`,
+    pooledShare: fit.pooledShare,
+    universe: observations.length,
+    datedUniverse: dated.length,
+    priorStrength: ODDS_PRIOR_STRENGTH,
+    terms: selection.terms.slice(),
+    kept: selection.terms.slice(),
+    rejected: ODDS_TERM_ORDER.filter((term) => !selection.terms.includes(term)),
+    trials: selection.trials,
+    validation: { loo: selection.loo, walkForward: selection.walkForward },
+    tables: fit.tables,
+    caveat: `Cross-sectional recorded-token probability fit as pooled-logit offsets for validated age, category, size, and growth evidence; each group is shrunk toward the pooled rate with ${ODDS_PRIOR_STRENGTH} prior observations. It is an actuarial probability proxy, not a launch-date forecast; it scales value-if-launched into expected value.`,
   };
+}
+
+export function predictLaunchOdds(p: SnapshotProtocol, asOf: string, launchOdds: LaunchOddsModel): { share: number; detail: LaunchOddsDetail } {
+  return predictOddsForObservation(oddsObservationFor(p, asOf), launchOdds.pooledShare, launchOdds.tables, launchOdds.terms);
 }
 
 function categoryPeersFor(fit: FittedCurve, p: SnapshotProtocol): ComparablePoint[] {
@@ -949,11 +1306,16 @@ function categoryPeersFor(fit: FittedCurve, p: SnapshotProtocol): ComparablePoin
 export function scorePreTokenProtocol(p: SnapshotProtocol, asOf: string, fit: FittedCurve, launchOdds: LaunchOddsModel, watchlist: Set<string>): ScoredRadarRow {
   const prediction = predictLogMcap(fit, p, asOf);
   const uncapped = Math.exp(prediction.logMcap);
-  const cappedValue = Math.max(1, Math.round(Math.min(fit.capUsd, uncapped)));
+  const valueIfLaunched = Math.max(1, Math.round(Math.min(fit.capUsd, uncapped)));
   const age = ageDays(asOf, p.listed_at);
-  const share = bandForAge(age, launchOdds.bands, launchOdds.pooledShare);
-  const p25 = Math.max(1, Math.round(Math.min(fit.capUsd, uncapped * Math.exp(fit.residualBand.p25))));
-  const p75 = Math.max(1, Math.round(Math.min(fit.capUsd, uncapped * Math.exp(fit.residualBand.p75))));
+  const launch = predictLaunchOdds(p, asOf, launchOdds);
+  const ev = Math.max(1, Math.round(valueIfLaunched * launch.share));
+  const bandValue = (quantileValue: number) => Math.max(1, Math.round(Math.min(fit.capUsd, uncapped * Math.exp(quantileValue))));
+  const p10 = bandValue(fit.residualBand.p10);
+  const p25 = bandValue(fit.residualBand.p25);
+  const p75 = bandValue(fit.residualBand.p75);
+  const p90 = bandValue(fit.residualBand.p90);
+  const evBand = (conditional: number) => Math.max(1, Math.round(conditional * launch.share));
   return {
     rank: 0,
     slug: p.slug,
@@ -966,12 +1328,21 @@ export function scorePreTokenProtocol(p: SnapshotProtocol, asOf: string, fit: Fi
     listed_at: p.listed_at,
     age_days: age,
     status: watchlist.has(p.slug) ? 'watchlist' : 'early',
-    implied_value_usd: cappedValue,
+    implied_value_usd: ev,
+    value_if_launched_usd: valueIfLaunched,
+    value_p10_usd: p10,
     value_p25_usd: Math.min(p25, p75),
     value_p75_usd: Math.max(p25, p75),
-    token_record_share: share,
-    odds: share,
-    probability_weighted_ev_usd: Math.max(1, Math.round(cappedValue * share)),
+    value_p90_usd: p90,
+    ev_p10_usd: evBand(p10),
+    ev_p25_usd: evBand(Math.min(p25, p75)),
+    ev_p75_usd: evBand(Math.max(p25, p75)),
+    ev_p90_usd: evBand(p90),
+    launch_odds: launch.share,
+    launch_odds_detail: launch.detail,
+    token_record_share: launch.share,
+    odds: launch.share,
+    probability_weighted_ev_usd: ev,
     rank_p05: 0,
     rank_p95: 0,
     valuation: {
@@ -1020,7 +1391,7 @@ function assignBootstrapRankIntervals(rows: ScoredRadarRow[], residuals: number[
   for (let draw = 0; draw < RANK_BOOTSTRAP_DRAWS; draw++) {
     const values = rows.map((row, index) => {
       const residual = centered[Math.floor(random() * centered.length)]!;
-      const value = Math.min(capUsd, Math.exp(row.valuation.predictedLogMcap + residual));
+      const value = Math.min(capUsd, Math.exp(row.valuation.predictedLogMcap + residual)) * (row.launch_odds ?? 1);
       return { index, value, slug: row.slug };
     }).sort((a, b) => b.value - a.value || a.slug.localeCompare(b.slug));
     values.forEach((entry, position) => draws[entry.index]!.push(position + 1));
@@ -1052,7 +1423,7 @@ function liveTokenRows(snapshot: Snapshot): LiveTokenRow[] {
 export function buildRadar(snapshot: Snapshot): RadarResult {
   const ledger = classifySnapshotProtocols(snapshot);
   const fit = fitValuationCurve(ledger.pricedComparables, snapshot.as_of);
-  const validation = validateValuationModel(ledger.pricedComparables, snapshot.as_of, fit.terms, fit.method);
+  const validation = validateValuationModel(ledger.pricedComparables, snapshot.as_of, fit.terms, fit.method, fit.residualBand);
   const launchOdds = estimateLaunchOdds(snapshot);
   const watchlist = new Set(snapshot.watchlist);
   const rows = ledger.rankable.map((p) => scorePreTokenProtocol(p, snapshot.as_of, fit, launchOdds, watchlist))
@@ -1070,6 +1441,88 @@ export function buildRadar(snapshot: Snapshot): RadarResult {
     ledger,
     launchOdds,
     watchlist: snapshot.watchlist.slice(),
+  };
+}
+
+export interface ProtocolAccountingGroup {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface ProtocolAccounting {
+  groups: ProtocolAccountingGroup[];
+  structuralBreakdown: ProtocolAccountingGroup[];
+  total: number;
+  snapshotTotal: number;
+}
+
+export interface BoardSelfCheck {
+  rowCount: number;
+  impliedValueSumUsd: number;
+  checksum: string;
+  checksumAlgorithm: string;
+  watchlistCovered: number;
+  watchlistTotal: number;
+  accounting: ProtocolAccounting;
+}
+
+function fnv1a32(text: string): string {
+  let hash = 0x811C9DC5;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+export function boardChecksum(rows: Array<{ slug: string; rank: number; implied_value_usd: number }>): string {
+  return fnv1a32(rows.map((row) => `${row.slug}|${row.rank}|${row.implied_value_usd}`).join('\n'));
+}
+
+export function buildProtocolAccounting(snapshot: Snapshot, ledger: IntegrityLedger, rows: Array<{ slug: string; tvl_usd: number; status: 'watchlist' | 'early' }>): ProtocolAccounting {
+  const watchlist = new Set(snapshot.watchlist);
+  let rankedWatchlist = 0;
+  let rankedEarly = 0;
+  let rankedOffList = 0;
+  for (const row of rows) {
+    if (watchlist.has(row.slug)) rankedWatchlist++;
+    else if (row.tvl_usd >= snapshot.floor_usd) rankedOffList++;
+    else rankedEarly++;
+  }
+  const counts = ledger.counts;
+  const structuralBreakdown = [
+    { key: 'excluded-bridges-staking', label: 'excluded bridges / staking wrappers', count: (counts['derivative-category'] ?? 0) + (counts['wrapped-staked-word'] ?? 0) },
+    { key: 'excluded-exchange', label: 'excluded exchange-prefix / CEX', count: (counts.cex ?? 0) + (counts['exchange-prefix'] ?? 0) },
+    { key: 'excluded-versioned', label: 'excluded canonical versions', count: counts['canonical-version'] ?? 0 },
+  ];
+  const structural = structuralBreakdown.reduce((sum, group) => sum + group.count, 0);
+  const groups = [
+    { key: 'ranked-watchlist', label: 'ranked watchlist', count: rankedWatchlist },
+    { key: 'ranked-early', label: 'ranked early below floor', count: rankedEarly },
+    { key: 'ranked-off-list', label: 'ranked off-list above floor', count: rankedOffList },
+    { key: 'priced-comparable', label: 'token trades — priced comps', count: counts['priced-comparable'] ?? 0 },
+    { key: 'token-no-usable-cap', label: 'token recorded — no usable cap', count: counts['live-unpriced-token'] ?? 0 },
+    { key: 'excluded-structural', label: 'excluded bridge / staking / exchange / versioned', count: structural },
+  ];
+  return {
+    groups,
+    structuralBreakdown,
+    total: groups.reduce((sum, group) => sum + group.count, 0),
+    snapshotTotal: snapshot.protocols.length,
+  };
+}
+
+export function buildBoardSelfCheck(rows: Array<{ slug: string; rank: number; implied_value_usd: number; tvl_usd: number; status: 'watchlist' | 'early' }>, snapshot: Snapshot, ledger: IntegrityLedger): BoardSelfCheck {
+  const slugs = new Set(rows.map((row) => row.slug));
+  return {
+    rowCount: rows.length,
+    impliedValueSumUsd: rows.reduce((sum, row) => sum + row.implied_value_usd, 0),
+    checksum: boardChecksum(rows),
+    checksumAlgorithm: 'FNV-1a32(slug|rank|implied_value_usd lines, UTF-16 code units)',
+    watchlistCovered: snapshot.watchlist.filter((slug) => slugs.has(slug)).length,
+    watchlistTotal: snapshot.watchlist.length,
+    accounting: buildProtocolAccounting(snapshot, ledger, rows),
   };
 }
 

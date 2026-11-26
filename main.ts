@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, parseSnapshot, type ScoredRadarRow } from './lib/model.ts';
+import { boardIssue, buildBoardSelfCheck, buildRadar, parseSnapshot, type BoardSelfCheck, type ScoredRadarRow } from './lib/model.ts';
 import { buildFarmPlan, type FarmPlan, type FarmVerdict } from './lib/farm.ts';
 import { methodologyText } from './lib/methodology.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
@@ -40,7 +40,7 @@ function copyTree(from: string, to: string): number {
   return count;
 }
 
-function pageData(radar: ReturnType<typeof buildRadar>, rows: BoardRow[]): string {
+function pageData(radar: ReturnType<typeof buildRadar>, rows: BoardRow[], selfCheck: BoardSelfCheck): string {
   const fit = radar.fit;
   const serializableFit = {
     method: fit.method,
@@ -71,6 +71,8 @@ function pageData(radar: ReturnType<typeof buildRadar>, rows: BoardRow[]): strin
       watchlistSize: radar.watchlist.length,
       rowCount: rows.length,
       liveCount: radar.liveRows.length,
+      impliedValueSumUsd: selfCheck.impliedValueSumUsd,
+      checksum: selfCheck.checksum,
     },
     rows,
     liveRows: radar.liveRows,
@@ -79,6 +81,7 @@ function pageData(radar: ReturnType<typeof buildRadar>, rows: BoardRow[]): strin
     ledger: { counts: radar.ledger.counts },
     launchOdds: radar.launchOdds,
     watchlist: radar.watchlist,
+    selfCheck,
   })};\n`;
 }
 
@@ -106,6 +109,7 @@ const board: BoardRow[] = radar.rows.map((row) => {
     farm_plan: plan,
   };
 });
+const selfCheck = buildBoardSelfCheck(board, snapshot, radar.ledger);
 const issue = boardIssue(board, snapshot);
 if (issue) {
   process.stderr.write(`token radar: board invalid: ${issue}\n`);
@@ -115,8 +119,8 @@ if (issue) {
 mkdirSync(output, { recursive: true });
 for (const sub of ['dashboard', 'screenshots']) rmSync(join(output, sub), { recursive: true, force: true });
 for (const stale of ['board.json', 'data.js', 'dossier.json']) rmSync(join(output, stale), { force: true });
-writeFileSync(join(output, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(output, 'data.js'), pageData(radar, board));
+writeFileSync(join(output, 'board.json'), `${JSON.stringify({ rows: board, selfCheck })}\n`);
+writeFileSync(join(output, 'data.js'), pageData(radar, board, selfCheck));
 const dashboardFiles = copyTree(join(here, 'dashboard'), join(output, 'dashboard'));
 writeFileSync(join(output, 'dashboard', 'methodology.md'), methodologyText(radar));
 const screenshotFiles = copyTree(join(here, 'screenshots'), join(output, 'screenshots'));
